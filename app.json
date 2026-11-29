@@ -20,6 +20,16 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "plugins": [
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Allow Language Practice to access your microphone for speaking exercises."
+        }
+      ],
+      "expo-status-bar",
+      "expo-asset"
+    ]
   }
 }
