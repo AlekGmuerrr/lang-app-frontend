@@ -17,6 +17,33 @@ export type SpeechToTextResponse = {
   recognized: boolean;
 };
 
+export type SpeechSegment = {
+  text: string;
+  language: string;
+};
+
+async function fetchWithTimeout(
+  input: RequestInfo,
+  init: RequestInit = {},
+  timeoutMs = 15000,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(
+        `Request timed out talking to ${API_BASE_URL}. Check Wi-Fi / API IP.`,
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function speechToText(
   audioUri: string,
   language: string = PRACTICE_LANGUAGE,
@@ -24,7 +51,7 @@ export async function speechToText(
   const audioResponse = await fetch(audioUri);
   const audioBuffer = await audioResponse.arrayBuffer();
 
-  const response = await fetch(
+  const response = await fetchWithTimeout(
     `${API_BASE_URL}/speechToText?language=${encodeURIComponent(language)}`,
     {
       method: 'POST',
@@ -48,7 +75,7 @@ export async function chat(
   message: string,
   history: ChatMessage[] = [],
 ): Promise<ChatResponse> {
-  const response = await fetch(`${API_BASE_URL}/chat`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ message, language: 'Spanish', history }),
@@ -63,11 +90,18 @@ export async function chat(
 }
 
 /** Downloads TTS audio to a cache file and returns its URI for playback. */
-export async function textToSpeech(text: string): Promise<string> {
-  const response = await fetch(`${API_BASE_URL}/textToSpeech`, {
+export async function textToSpeech(
+  input: string | SpeechSegment[],
+  language: string = PRACTICE_LANGUAGE,
+): Promise<string> {
+  const body = Array.isArray(input)
+    ? { segments: input }
+    : { text: input, language };
+
+  const response = await fetchWithTimeout(`${API_BASE_URL}/textToSpeech`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, language: PRACTICE_LANGUAGE }),
+    body: JSON.stringify(body),
   });
 
   if (!response.ok) {

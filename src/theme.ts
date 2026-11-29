@@ -1,0 +1,16 @@
+export const colors = {
+  bg: '#0b1020',
+  bgElevated: '#141a2e',
+  bgCard: '#1a2238',
+  text: '#f8fafc',
+  textMuted: '#94a3b8',
+  textSoft: '#64748b',
+  accent: '#3b82f6',
+  accentSoft: '#1d4ed8',
+  success: '#22c55e',
+  successDark: '#15803d',
+  danger: '#ef4444',
+  dangerDark: '#b91c1c',
+  lesson: '#38bdf8',
+  border: '#243049',
+};
