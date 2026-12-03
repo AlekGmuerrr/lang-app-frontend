@@ -9,6 +9,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { useAuth } from '../auth/AuthContext';
 import { colors } from '../theme';
@@ -50,7 +51,7 @@ export function LoginScreen() {
 
   if (!configured) {
     return (
-      <View style={styles.container}>
+      <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
         <Text style={styles.kicker}>Login</Text>
         <Text style={styles.title}>Firebase setup needed</Text>
         <Text style={styles.body}>
@@ -64,15 +65,16 @@ export function LoginScreen() {
           <Text style={styles.cardLine}>EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID</Text>
           <Text style={styles.cardLine}>EXPO_PUBLIC_FIREBASE_APP_ID</Text>
         </View>
-      </View>
+      </SafeAreaView>
     );
   }
 
   return (
-    <KeyboardAvoidingView
-      style={styles.container}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-    >
+    <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
+      <KeyboardAvoidingView
+        style={styles.container}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
       <Text style={styles.kicker}>Language Practice</Text>
       <Text style={styles.title}>
         {mode === 'signin' ? 'Welcome back' : 'Create your account'}
@@ -108,7 +110,7 @@ export function LoginScreen() {
         disabled={busy}
       >
         {busy ? (
-          <ActivityIndicator color="#fff" />
+          <ActivityIndicator color={colors.onAccent} />
         ) : (
           <Text style={styles.ctaText}>
             {mode === 'signin' ? 'Sign in' : 'Create account'}
@@ -129,16 +131,21 @@ export function LoginScreen() {
             : 'Already have an account? Sign in'}
         </Text>
       </TouchableOpacity>
-    </KeyboardAvoidingView>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
+  safe: {
+    flex: 1,
+    backgroundColor: colors.bg,
+  },
   container: {
     flex: 1,
     backgroundColor: colors.bg,
     paddingHorizontal: 20,
-    paddingTop: 72,
+    paddingTop: 24,
   },
   kicker: {
     color: colors.accent,
@@ -173,7 +180,7 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   input: {
-    backgroundColor: colors.bgCard,
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: 12,
@@ -184,7 +191,7 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   error: {
-    color: '#fca5a5',
+    color: colors.danger,
     marginBottom: 12,
   },
   cta: {
@@ -198,7 +205,7 @@ const styles = StyleSheet.create({
     opacity: 0.7,
   },
   ctaText: {
-    color: '#fff',
+    color: colors.onAccent,
     fontSize: 16,
     fontWeight: '700',
   },

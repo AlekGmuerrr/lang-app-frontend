@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import {
   ActivityIndicator,
+  ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { useAuth } from '../auth/AuthContext';
 import { API_BASE_URL, PRACTICE_LANGUAGE } from '../config';
@@ -39,8 +41,12 @@ export function SettingsScreen() {
   };
 
   return (
-    <View style={styles.container}>
-      <Text style={styles.kicker}>Settings</Text>
+    <SafeAreaView style={styles.safe} edges={['top']}>
+      <ScrollView
+        contentContainerStyle={styles.container}
+        showsVerticalScrollIndicator={false}
+      >
+        <Text style={styles.kicker}>Settings</Text>
       <Text style={styles.title}>Your preferences</Text>
 
       <View style={styles.card}>
@@ -102,22 +108,28 @@ export function SettingsScreen() {
       <View style={styles.card}>
         <Text style={styles.label}>Voice phrases</Text>
         <Text style={styles.note}>Free convo: “hey Alek” / “goodbye Alek”</Text>
-        <Text style={styles.note}>Lessons: “next lesson” / “end lesson”</Text>
+        <Text style={styles.note}>
+          Lessons: “start lesson” / “next lesson” / “end lesson”
+        </Text>
       </View>
 
       <TouchableOpacity style={styles.logout} onPress={() => void logOut()}>
         <Text style={styles.logoutText}>Sign out</Text>
       </TouchableOpacity>
-    </View>
+      </ScrollView>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
+  safe: {
     flex: 1,
     backgroundColor: colors.bg,
+  },
+  container: {
     paddingHorizontal: 20,
-    paddingTop: 28,
+    paddingTop: 12,
+    paddingBottom: 24,
   },
   kicker: {
     color: colors.textSoft,
@@ -134,7 +146,7 @@ const styles = StyleSheet.create({
     marginBottom: 18,
   },
   card: {
-    backgroundColor: colors.bgCard,
+    backgroundColor: colors.bgElevated,
     borderRadius: 14,
     padding: 14,
     borderWidth: 1,
@@ -173,12 +185,12 @@ const styles = StyleSheet.create({
   langChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderRadius: 999,
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: colors.border,
     paddingVertical: 8,
     paddingHorizontal: 12,
-    backgroundColor: colors.bgElevated,
+    backgroundColor: colors.bg,
   },
   langChipActive: {
     borderColor: colors.accent,

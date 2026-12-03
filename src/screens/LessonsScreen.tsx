@@ -1,38 +1,53 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { speechToText } from '../api';
+import { speechToTextLanguages } from '../api';
 import { useAuth } from '../auth/AuthContext';
+import { LessonPicker } from '../components/LessonPicker';
 import { VoiceSessionView } from '../components/VoiceSessionView';
 import { useHandsFreeLoop } from '../hooks/useHandsFreeLoop';
+import { useTranscript } from '../hooks/useTranscript';
 import type { AppLanguage } from '../languages';
 import {
   asNativeSpeech,
   clampLessonProgress,
   currentLesson,
+  completedLessonSet,
   currentStep,
+  formatCloseFeedback,
   formatStepHint,
   formatStepPrompt,
   formatStepSuccess,
   getDefaultLessonProgress,
   isLastLesson,
-  isStepMatch,
   joinSpeech,
   lessonCopy,
   lessonIntro,
+  LESSONS,
+  markLessonCompleted,
+  materializeCompleted,
   stepMeaning,
   type LessonProgress,
 } from '../lessons';
-import { containsEndLesson, containsNextLesson } from '../phrases';
+import {
+  anyTranscriptMatches,
+  containsEndLesson,
+  containsNextLesson,
+  containsStartLesson,
+} from '../phrases';
+import { evaluateStep } from '../pronunciation';
 import { colors } from '../theme';
 
 export function LessonsScreen() {
   const { profile, updateLessonProgress } = useAuth();
   const nativeLanguage: AppLanguage = profile?.nativeLanguage ?? 'english';
 
-  const [active, setActive] = useState(false);
-  const [transcript, setTranscript] = useState('');
-  const [reply, setReply] = useState('');
+  const [armed, setArmed] = useState(false);
+  const [sessionActive, setSessionActive] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [heardText, setHeardText] = useState('');
+  const { messages, add: addMessage, clear: clearMessages } = useTranscript();
   const [lessonProgress, setLessonProgress] = useState<LessonProgress>(
     () =>
       clampLessonProgress(
@@ -43,9 +58,13 @@ export function LessonsScreen() {
 
   const progressRef = useRef<LessonProgress>(lessonProgress);
   const nativeRef = useRef<AppLanguage>(nativeLanguage);
+  const sessionActiveRef = useRef(false);
   const awaitingCommandRef = useRef(false);
   const pendingOpenerRef = useRef<ReturnType<typeof formatStepPrompt> | null>(
     null,
+  );
+  const startLessonRef = useRef<(resume: boolean) => Promise<void>>(
+    async () => {},
   );
   const speakRef = useRef<
     (
@@ -59,15 +78,28 @@ export function LessonsScreen() {
   }, [nativeLanguage]);
 
   useEffect(() => {
-    if (!profile?.lessonProgress || active) return;
+    sessionActiveRef.current = sessionActive;
+  }, [sessionActive]);
+
+  useEffect(() => {
+    if (!profile?.lessonProgress || sessionActive) return;
     const clamped = clampLessonProgress(profile.lessonProgress);
     setLessonProgress(clamped);
     progressRef.current = clamped;
-  }, [profile?.lessonProgress, active]);
+  }, [profile?.lessonProgress, sessionActive]);
 
   const saveProgress = useCallback(
     async (progress: LessonProgress) => {
-      const clamped = clampLessonProgress(progress);
+      // Many callers build progress by hand — never let that drop the completed list.
+      const previous = progressRef.current;
+      const withCompleted: LessonProgress =
+        progress.completedLessons === undefined
+          ? {
+              ...progress,
+              completedLessons: materializeCompleted(previous).completedLessons,
+            }
+          : progress;
+      const clamped = clampLessonProgress(withCompleted);
       setLessonProgress(clamped);
       progressRef.current = clamped;
       try {
@@ -84,33 +116,56 @@ export function LessonsScreen() {
       const lang = nativeRef.current;
       const copy = lessonCopy(lang);
 
-      const [spanishStt, englishStt] = await Promise.all([
-        speechToText(uri, 'spanish'),
-        speechToText(uri, 'english'),
-      ]);
-
-      const englishText = englishStt.transcript?.trim() ?? '';
-      const spanishText = spanishStt.transcript?.trim() ?? '';
+      // English first — lesson commands are English and STT mangles them less there.
+      const byLang = await speechToTextLanguages(uri, ['english', 'spanish']);
+      const englishText = byLang.english?.transcript?.trim() ?? '';
+      const spanishText = byLang.spanish?.transcript?.trim() ?? '';
       const spoken = spanishText || englishText;
-      setTranscript(spoken || englishText);
+      const heard = englishText || spanishText || spoken;
 
-      if (containsEndLesson(englishText) || containsEndLesson(spanishText)) {
+      // Waiting for "start lesson" / "resume lesson" (idle armed mode).
+      if (!sessionActiveRef.current) {
+        setHeardText(heard);
+        if (
+          anyTranscriptMatches(
+            containsStartLesson,
+            englishText,
+            spanishText,
+          )
+        ) {
+          const resume = progressRef.current.inProgress;
+          await startLessonRef.current(resume);
+          return;
+        }
+        return;
+      }
+
+      if (
+        anyTranscriptMatches(containsEndLesson, englishText, spanishText)
+      ) {
+        addMessage('user', heard);
         await saveProgress({ ...progressRef.current, inProgress: true });
         awaitingCommandRef.current = false;
         setAwaitingCommand(false);
-        setActive(false);
-        setReply(copy.paused);
+        setSessionActive(false);
+        setArmed(false);
+        addMessage('tutor', copy.paused);
         await speakRef.current(asNativeSpeech(copy.paused, lang));
         return;
       }
 
       if (awaitingCommandRef.current) {
-        if (containsNextLesson(englishText) || containsNextLesson(spanishText)) {
+        addMessage('user', heard);
+        if (
+          anyTranscriptMatches(containsNextLesson, englishText, spanishText) ||
+          anyTranscriptMatches(containsStartLesson, englishText, spanishText)
+        ) {
           if (isLastLesson(progressRef.current)) {
             awaitingCommandRef.current = false;
             setAwaitingCommand(false);
-            setActive(false);
-            setReply(copy.finishedAll);
+            setSessionActive(false);
+            setArmed(false);
+            addMessage('tutor', copy.finishedAll);
             await speakRef.current(asNativeSpeech(copy.finishedAll, lang));
             return;
           }
@@ -132,24 +187,40 @@ export function LessonsScreen() {
             ),
             formatStepPrompt(step, lang),
           );
-          setReply(opener.map((s) => s.text).join(' '));
+          addMessage('tutor', opener.map((s) => s.text).join(' '));
           await speakRef.current(opener);
           return;
         }
 
+        addMessage('tutor', copy.nextOrEnd);
         await speakRef.current(asNativeSpeech(copy.nextOrEnd, lang));
         return;
       }
 
       if (!spoken) return;
+      addMessage('user', spoken);
 
       const progress = progressRef.current;
       const lesson = currentLesson(progress);
       const step = currentStep(progress);
 
-      if (!isStepMatch(spoken, step)) {
+      // Grade both recognizers' transcripts; the best one counts.
+      const evaluation = evaluateStep([spanishText, englishText], step);
+
+      if (evaluation.result === 'close') {
+        const feedback = formatCloseFeedback(
+          step,
+          evaluation.problemWords,
+          lang,
+        );
+        addMessage('tutor', feedback.map((s) => s.text).join(' '));
+        await speakRef.current(feedback);
+        return;
+      }
+
+      if (evaluation.result === 'miss') {
         const hint = formatStepHint(step, lang);
-        setReply(hint.map((s) => s.text).join(' '));
+        addMessage('tutor', hint.map((s) => s.text).join(' '));
         await speakRef.current(hint);
         return;
       }
@@ -167,12 +238,13 @@ export function LessonsScreen() {
           formatStepSuccess(step, lang),
           formatStepPrompt(nextStep, lang),
         );
-        setReply(msg.map((s) => s.text).join(' '));
+        addMessage('tutor', msg.map((s) => s.text).join(' '));
         await speakRef.current(msg);
         return;
       }
 
-      const completionBase = {
+      const completionBase: LessonProgress = {
+        ...markLessonCompleted(progress, progress.lessonIndex),
         lessonIndex: progress.lessonIndex,
         stepIndex: 0,
         inProgress: false,
@@ -187,62 +259,93 @@ export function LessonsScreen() {
         formatStepSuccess(step, lang),
         asNativeSpeech(copy.completed(lesson.title), lang),
       );
-      setReply(done.map((s) => s.text).join(' '));
+      addMessage('tutor', done.map((s) => s.text).join(' '));
       await speakRef.current(done);
     },
-    [saveProgress],
+    [saveProgress, addMessage],
   );
 
-  const loop = useHandsFreeLoop({ active, onClip });
+  const loop = useHandsFreeLoop({
+    active: armed || sessionActive,
+    onClip,
+  });
   speakRef.current = loop.speak;
 
   useEffect(() => {
-    if (!active || !pendingOpenerRef.current) return;
+    if (!sessionActive || !pendingOpenerRef.current) return;
     const opener = pendingOpenerRef.current;
     pendingOpenerRef.current = null;
     void speakRef.current(opener);
-  }, [active]);
+  }, [sessionActive]);
 
-  const startLesson = async (resume: boolean) => {
-    setTranscript('');
-    setReply('');
-    awaitingCommandRef.current = false;
-    setAwaitingCommand(false);
-    loop.setError('');
+  const startLesson = useCallback(
+    async (resume: boolean) => {
+      setHeardText('');
+      clearMessages();
+      awaitingCommandRef.current = false;
+      setAwaitingCommand(false);
+      loop.setError('');
 
-    const lang = nativeRef.current;
-    const current = progressRef.current;
-    const wasInProgress = current.inProgress;
-    let progressToUse = current;
+      const lang = nativeRef.current;
+      const current = progressRef.current;
+      const wasInProgress = current.inProgress;
+      let progressToUse = current;
 
-    if (!resume || !wasInProgress) {
-      progressToUse = {
-        lessonIndex: current.lessonIndex,
+      if (!resume || !wasInProgress) {
+        progressToUse = {
+          lessonIndex: current.lessonIndex,
+          stepIndex: 0,
+          inProgress: true,
+        };
+      } else {
+        progressToUse = { ...current, inProgress: true };
+      }
+      await saveProgress(progressToUse);
+
+      const lesson = currentLesson(progressToUse);
+      const step = currentStep(progressToUse);
+      const resumeText =
+        resume && wasInProgress
+          ? lessonCopy(lang).resume
+          : lessonIntro(lesson, lang);
+      const opener = joinSpeech(
+        asNativeSpeech(`${resumeText} ${lesson.title}.`, lang),
+        formatStepPrompt(step, lang),
+      );
+      addMessage('tutor', opener.map((s) => s.text).join(' '));
+      pendingOpenerRef.current = opener;
+      setArmed(false);
+      setSessionActive(true);
+    },
+    [loop, saveProgress, addMessage, clearMessages],
+  );
+  startLessonRef.current = startLesson;
+
+  /** Picker: start any lesson from its first phrase (completed list is kept). */
+  const startLessonAt = useCallback(
+    async (lessonIndex: number) => {
+      const base = materializeCompleted(progressRef.current);
+      await saveProgress({
+        ...base,
+        lessonIndex,
         stepIndex: 0,
         inProgress: true,
-      };
-    } else {
-      progressToUse = { ...current, inProgress: true };
-    }
-    await saveProgress(progressToUse);
+      });
+      await startLesson(false);
+    },
+    [saveProgress, startLesson],
+  );
 
-    const lesson = currentLesson(progressToUse);
-    const step = currentStep(progressToUse);
-    const resumeText =
-      resume && wasInProgress
-        ? lessonCopy(lang).resume
-        : lessonIntro(lesson, lang);
-    const opener = joinSpeech(
-      asNativeSpeech(`${resumeText} ${lesson.title}.`, lang),
-      formatStepPrompt(step, lang),
-    );
-    setReply(opener.map((s) => s.text).join(' '));
-    pendingOpenerRef.current = opener;
-    setActive(true);
+  const armListening = () => {
+    setHeardText('');
+    clearMessages();
+    loop.setError('');
+    setArmed(true);
   };
 
   const end = () => {
-    setActive(false);
+    setSessionActive(false);
+    setArmed(false);
     awaitingCommandRef.current = false;
     setAwaitingCommand(false);
   };
@@ -251,15 +354,34 @@ export function LessonsScreen() {
   const step = currentStep(lessonProgress);
   const meaning = stepMeaning(step, nativeLanguage);
   const canResume = lessonProgress.inProgress;
+  const completedCount = completedLessonSet(lessonProgress).size;
 
-  if (!active) {
+  if (picking && !armed && !sessionActive) {
     return (
-      <View style={styles.idle}>
+      <LessonPicker
+        progress={lessonProgress}
+        nativeLanguage={nativeLanguage}
+        onClose={() => setPicking(false)}
+        onStart={(lessonIndex, mode) => {
+          setPicking(false);
+          if (mode === 'resume') {
+            void startLesson(true);
+          } else {
+            void startLessonAt(lessonIndex);
+          }
+        }}
+      />
+    );
+  }
+
+  if (!armed && !sessionActive) {
+    return (
+      <SafeAreaView style={styles.idle} edges={['top']}>
         <Text style={styles.kicker}>Lessons</Text>
         <Text style={styles.title}>Learn Spanish step by step</Text>
         <Text style={styles.body}>
-          Structured speaking practice for beginners. Start a lesson when you’re
-          ready, then go hands-free while you drive or walk.
+          Structured speaking practice for beginners. Start when you’re ready,
+          then go hands-free — say “start lesson” to begin.
         </Text>
 
         <View style={styles.card}>
@@ -274,7 +396,10 @@ export function LessonsScreen() {
         </View>
 
         <View style={styles.helpCard}>
-          <Text style={styles.helpTitle}>Voice commands in a lesson</Text>
+          <Text style={styles.helpTitle}>Voice commands</Text>
+          <Text style={styles.helpLine}>
+            “start lesson” / “resume lesson” — begin
+          </Text>
           <Text style={styles.helpLine}>
             “next lesson” — continue after finishing
           </Text>
@@ -283,24 +408,65 @@ export function LessonsScreen() {
           </Text>
         </View>
 
-        <TouchableOpacity
-          style={styles.cta}
-          onPress={() => void startLesson(canResume)}
-        >
+        <TouchableOpacity style={styles.cta} onPress={armListening}>
           <Text style={styles.ctaText}>
-            {canResume ? 'Resume lesson' : 'Start lesson'}
+            {canResume ? 'Ready to resume' : 'Ready to start'}
           </Text>
         </TouchableOpacity>
 
-        {canResume && (
-          <TouchableOpacity
-            style={styles.secondary}
-            onPress={() => void startLesson(false)}
-          >
-            <Text style={styles.secondaryText}>Restart current lesson</Text>
-          </TouchableOpacity>
-        )}
-      </View>
+        <TouchableOpacity
+          style={styles.secondary}
+          onPress={() => void startLesson(canResume)}
+        >
+          <Text style={styles.secondaryText}>
+            {canResume ? 'Resume now (skip phrase)' : 'Start now (skip phrase)'}
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.secondary}
+          onPress={() => setPicking(true)}
+        >
+          <Text style={styles.secondaryText}>
+            Browse all lessons · {completedCount} of {LESSONS.length} done
+          </Text>
+        </TouchableOpacity>
+      </SafeAreaView>
+    );
+  }
+
+  if (armed && !sessionActive) {
+    const statusHint =
+      loop.status === 'idle'
+        ? 'Listening for “start lesson”…'
+        : loop.status === 'recording'
+          ? loop.heardSpeech
+            ? 'Got it — pause when finished'
+            : 'Say “start lesson” or “resume lesson”'
+          : loop.status === 'processing'
+            ? 'Checking…'
+            : 'Tutor speaking…';
+
+    return (
+      <VoiceSessionView
+        title="Lessons"
+        subtitle={
+          canResume
+            ? 'Say “resume lesson” or “start lesson”'
+            : 'Say “start lesson”'
+        }
+        status={loop.status}
+        isRecording={loop.isRecording}
+        heardSpeech={loop.heardSpeech}
+        meterLabel={loop.meterLabel}
+        messages={messages}
+        heardText={heardText}
+        error={loop.error}
+        statusHint={statusHint}
+        accent="lesson"
+        endLabel="Cancel"
+        onEnd={end}
+      />
     );
   }
 
@@ -308,11 +474,13 @@ export function LessonsScreen() {
     loop.status === 'idle'
       ? awaitingCommand
         ? 'Waiting for “next lesson” or “end lesson”…'
-        : 'Starting lesson turn…'
+        : 'Getting ready for your turn…'
       : loop.status === 'recording'
         ? loop.heardSpeech
           ? 'Got it — pause when finished'
-          : 'Your turn — speak the phrase'
+          : awaitingCommand
+            ? 'Say “next lesson” or “end lesson”'
+            : 'Your turn — speak the phrase'
         : loop.status === 'processing'
           ? 'Checking…'
           : 'Tutor speaking…';
@@ -325,8 +493,8 @@ export function LessonsScreen() {
       isRecording={loop.isRecording}
       heardSpeech={loop.heardSpeech}
       meterLabel={loop.meterLabel}
-      transcript={transcript}
-      reply={reply}
+      messages={messages}
+      heardText={heardText}
       error={loop.error}
       statusHint={statusHint}
       accent="lesson"
@@ -348,7 +516,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.bg,
     paddingHorizontal: 20,
-    paddingTop: 28,
+    paddingTop: 12,
     paddingBottom: 20,
   },
   kicker: {
@@ -372,7 +540,7 @@ const styles = StyleSheet.create({
     marginBottom: 20,
   },
   card: {
-    backgroundColor: colors.bgCard,
+    backgroundColor: colors.bgElevated,
     borderRadius: 18,
     padding: 18,
     borderWidth: 1,
@@ -406,8 +574,10 @@ const styles = StyleSheet.create({
     fontSize: 13,
   },
   helpCard: {
-    backgroundColor: colors.bgElevated,
+    backgroundColor: colors.bgCard,
     borderRadius: 14,
+    borderWidth: 1,
+    borderColor: colors.border,
     padding: 14,
     marginBottom: 20,
   },
@@ -428,7 +598,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   ctaText: {
-    color: '#fff',
+    color: colors.onAccent,
     fontSize: 17,
     fontWeight: '700',
   },
@@ -443,8 +613,10 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   activeCard: {
-    backgroundColor: colors.bgCard,
+    backgroundColor: colors.bgElevated,
     borderRadius: 16,
+    borderWidth: 1,
+    borderColor: colors.border,
     padding: 14,
     alignItems: 'center',
     marginBottom: 8,

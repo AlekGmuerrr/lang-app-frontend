@@ -1,17 +1,18 @@
-import { StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, Text } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { colors } from '../theme';
 
 export function FriendsScreen() {
   return (
-    <View style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top']}>
       <Text style={styles.kicker}>Friends</Text>
       <Text style={styles.title}>Coming soon</Text>
       <Text style={styles.body}>
         Practice with friends and language partners will live here. For now,
         keep building skills in Lessons and Free Convo.
       </Text>
-    </View>
+    </SafeAreaView>
   );
 }
 
@@ -20,7 +21,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.bg,
     paddingHorizontal: 20,
-    paddingTop: 28,
+    paddingTop: 12,
   },
   kicker: {
     color: colors.textSoft,

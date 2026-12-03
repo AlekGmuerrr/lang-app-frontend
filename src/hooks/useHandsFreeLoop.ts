@@ -14,8 +14,10 @@ import {
   AZURE_WAV_PRESET,
   MAX_RECORDING_MS,
   MIN_RECORDING_MS_BEFORE_SILENCE_STOP,
+  NO_METERING_FALLBACK_MS,
   SILENCE_DURATION_MS,
   SPEECH_METERING_THRESHOLD_DB,
+  SPEECH_PEAK_DROP_DB,
 } from '../recordingPreset';
 
 export type LoopStatus = 'idle' | 'recording' | 'processing' | 'speaking';
@@ -40,15 +42,22 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
   const statusRef = useRef<LoopStatus>('idle');
   const onClipRef = useRef(onClip);
   const heardSpeechRef = useRef(false);
+  const speechPeakDbRef = useRef(-160);
+  const lastLoudAtRef = useRef<number | null>(null);
   const silenceStartedAtRef = useRef<number | null>(null);
   const recordingStartedAtRef = useRef<number | null>(null);
+  const idleStartedAtRef = useRef<number | null>(null);
   const processingRef = useRef(false);
   const awaitingPlaybackEndRef = useRef(false);
   const wasPlayingRef = useRef(false);
   const spokeThisTurnRef = useRef(false);
   const listenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const playbackWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const playbackPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const startListeningRef = useRef<() => Promise<void>>(async () => {});
   const stopAndProcessRef = useRef<() => Promise<void>>(async () => {});
+  const playerRef = useRef(player);
+  playerRef.current = player;
 
   useEffect(() => {
     activeRef.current = active;
@@ -56,6 +65,11 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
 
   useEffect(() => {
     statusRef.current = status;
+    if (status === 'idle' && activeRef.current) {
+      if (idleStartedAtRef.current == null) idleStartedAtRef.current = Date.now();
+    } else {
+      idleStartedAtRef.current = null;
+    }
   }, [status]);
 
   useEffect(() => {
@@ -69,7 +83,18 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
     }
   };
 
-  const scheduleListen = useCallback((delayMs = 400) => {
+  const clearPlaybackWatchdog = () => {
+    if (playbackWatchdogRef.current) {
+      clearTimeout(playbackWatchdogRef.current);
+      playbackWatchdogRef.current = null;
+    }
+    if (playbackPollRef.current) {
+      clearInterval(playbackPollRef.current);
+      playbackPollRef.current = null;
+    }
+  };
+
+  const scheduleListen = useCallback((delayMs = 250) => {
     clearListenTimer();
     listenTimerRef.current = setTimeout(() => {
       void startListeningRef.current();
@@ -91,6 +116,15 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
     })();
   }, []);
 
+  const resetSpeechDetection = () => {
+    heardSpeechRef.current = false;
+    speechPeakDbRef.current = -160;
+    lastLoudAtRef.current = null;
+    silenceStartedAtRef.current = null;
+    setHeardSpeech(false);
+    setMeterLabel('');
+  };
+
   const startListening = useCallback(async () => {
     if (!activeRef.current) return;
     if (processingRef.current) return;
@@ -100,12 +134,13 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
 
     try {
       setError('');
-      heardSpeechRef.current = false;
-      setHeardSpeech(false);
-      silenceStartedAtRef.current = null;
+      resetSpeechDetection();
 
+      // Ensure tutor audio is fully stopped before opening the mic.
       try {
-        player.pause();
+        if (playerRef.current.playing) {
+          playerRef.current.pause();
+        }
       } catch {
         // ignore
       }
@@ -117,23 +152,30 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
       await recorder.prepareToRecordAsync();
       recorder.record();
       recordingStartedAtRef.current = Date.now();
+      idleStartedAtRef.current = null;
       setStatus('recording');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not start listening.');
       setStatus('idle');
-      if (activeRef.current) scheduleListen(1200);
+      if (activeRef.current) scheduleListen(800);
     }
-  }, [player, recorder, scheduleListen]);
+  }, [recorder, scheduleListen]);
 
   useEffect(() => {
     startListeningRef.current = startListening;
   }, [startListening]);
 
   const resumeAfterSpeech = useCallback(() => {
+    clearPlaybackWatchdog();
     awaitingPlaybackEndRef.current = false;
     wasPlayingRef.current = false;
+    try {
+      if (playerRef.current.playing) playerRef.current.pause();
+    } catch {
+      // ignore
+    }
     setStatus('idle');
-    if (activeRef.current) scheduleListen(500);
+    if (activeRef.current) scheduleListen(400);
   }, [scheduleListen]);
 
   const speak = useCallback(
@@ -143,25 +185,68 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
         : [{ text: input, language }];
       const display = segments.map((s) => s.text).join(' ');
       spokeThisTurnRef.current = true;
-      const audioUri = await textToSpeech(segments);
+
+      // Block mic immediately — including during TTS network fetch.
+      clearListenTimer();
+      clearPlaybackWatchdog();
       awaitingPlaybackEndRef.current = true;
       wasPlayingRef.current = false;
-      player.replace(audioUri);
-      player.play();
       setStatus('speaking');
 
-      const estimatedMs = Math.min(20000, Math.max(3000, display.length * 90));
-      setTimeout(() => {
-        if (awaitingPlaybackEndRef.current) resumeAfterSpeech();
+      try {
+        if (recorder.isRecording) {
+          await recorder.stop();
+        }
+      } catch {
+        // ignore
+      }
+
+      const audioUri = await textToSpeech(segments);
+      if (!activeRef.current) {
+        awaitingPlaybackEndRef.current = false;
+        return display;
+      }
+
+      player.replace(audioUri);
+      player.play();
+
+      // Poll playback directly — playerStatus alone can miss end events.
+      let sawPlay = false;
+      playbackPollRef.current = setInterval(() => {
+        if (!awaitingPlaybackEndRef.current) return;
+        let playing = false;
+        try {
+          playing = Boolean(playerRef.current.playing);
+        } catch {
+          playing = false;
+        }
+        if (playing) {
+          sawPlay = true;
+          wasPlayingRef.current = true;
+          return;
+        }
+        if (sawPlay) {
+          resumeAfterSpeech();
+        }
+      }, 150);
+
+      // Hard ceiling so a stuck player never blocks lessons forever.
+      const estimatedMs = Math.min(45000, Math.max(10000, display.length * 120));
+      playbackWatchdogRef.current = setTimeout(() => {
+        if (awaitingPlaybackEndRef.current) {
+          resumeAfterSpeech();
+        }
       }, estimatedMs);
 
       return display;
     },
-    [player, resumeAfterSpeech],
+    [player, recorder, resumeAfterSpeech],
   );
 
   const stopAndProcess = useCallback(async () => {
     if (processingRef.current) return;
+    if (statusRef.current !== 'recording' && !recorder.isRecording) return;
+
     processingRef.current = true;
     clearListenTimer();
     spokeThisTurnRef.current = false;
@@ -171,11 +256,8 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
         await recorder.stop();
       }
       setStatus('processing');
-      heardSpeechRef.current = false;
-      setHeardSpeech(false);
-      silenceStartedAtRef.current = null;
+      resetSpeechDetection();
       recordingStartedAtRef.current = null;
-      setMeterLabel('');
 
       const uri = recorder.uri;
       if (!uri) {
@@ -187,13 +269,13 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
       // If speak() already started playback, it owns the resume cycle.
       if (!spokeThisTurnRef.current && activeRef.current) {
         setStatus('idle');
-        scheduleListen(350);
+        scheduleListen(220);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Something went wrong.');
       if (activeRef.current) {
         setStatus('idle');
-        scheduleListen(800);
+        scheduleListen(500);
       } else {
         setStatus('idle');
       }
@@ -206,49 +288,107 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
     stopAndProcessRef.current = stopAndProcess;
   }, [stopAndProcess]);
 
+  // Dedicated silence / max-duration watchdog while recording.
   useEffect(() => {
-    if (status !== 'recording' || !recorderState.isRecording) return;
+    if (status !== 'recording') return;
 
-    const now = Date.now();
-    const elapsed = recordingStartedAtRef.current
-      ? now - recordingStartedAtRef.current
-      : 0;
+    const id = setInterval(() => {
+      if (!activeRef.current) return;
+      if (processingRef.current) return;
+      if (statusRef.current !== 'recording') return;
 
-    if (elapsed >= MAX_RECORDING_MS) {
-      void stopAndProcessRef.current();
-      return;
-    }
+      const now = Date.now();
+      const elapsed = recordingStartedAtRef.current
+        ? now - recordingStartedAtRef.current
+        : 0;
 
-    const metering = recorderState.metering;
-    if (typeof metering !== 'number') return;
-    setMeterLabel(`${metering.toFixed(0)} dB`);
+      if (elapsed >= MAX_RECORDING_MS) {
+        void stopAndProcessRef.current();
+        return;
+      }
 
-    if (metering > SPEECH_METERING_THRESHOLD_DB) {
-      heardSpeechRef.current = true;
-      setHeardSpeech(true);
-      silenceStartedAtRef.current = null;
-      return;
-    }
+      let metering: number | undefined;
+      let isRecording = false;
+      try {
+        const snap = recorder.getStatus();
+        isRecording = Boolean(snap.isRecording);
+        metering =
+          typeof snap.metering === 'number' ? snap.metering : undefined;
+      } catch {
+        isRecording = recorder.isRecording;
+      }
 
-    if (!heardSpeechRef.current) return;
-    if (elapsed < MIN_RECORDING_MS_BEFORE_SILENCE_STOP) return;
+      if (!isRecording && elapsed >= NO_METERING_FALLBACK_MS) {
+        void stopAndProcessRef.current();
+        return;
+      }
 
-    if (silenceStartedAtRef.current == null) {
-      silenceStartedAtRef.current = now;
-      return;
-    }
+      if (typeof metering !== 'number') {
+        if (elapsed >= NO_METERING_FALLBACK_MS) {
+          void stopAndProcessRef.current();
+        }
+        return;
+      }
 
-    if (now - silenceStartedAtRef.current >= SILENCE_DURATION_MS) {
-      void stopAndProcessRef.current();
-    }
-  }, [recorderState.isRecording, recorderState.metering, status]);
+      setMeterLabel(`${metering.toFixed(0)} dB`);
 
+      if (metering > SPEECH_METERING_THRESHOLD_DB) {
+        heardSpeechRef.current = true;
+        setHeardSpeech(true);
+        speechPeakDbRef.current = Math.max(speechPeakDbRef.current, metering);
+        lastLoudAtRef.current = now;
+        silenceStartedAtRef.current = null;
+        return;
+      }
+
+      if (!heardSpeechRef.current) {
+        if (elapsed >= NO_METERING_FALLBACK_MS + 1000) {
+          void stopAndProcessRef.current();
+        }
+        return;
+      }
+
+      if (elapsed < MIN_RECORDING_MS_BEFORE_SILENCE_STOP) return;
+
+      const isSilent =
+        metering <= SPEECH_METERING_THRESHOLD_DB ||
+        metering <= speechPeakDbRef.current - SPEECH_PEAK_DROP_DB;
+
+      if (!isSilent) {
+        silenceStartedAtRef.current = null;
+        return;
+      }
+
+      if (silenceStartedAtRef.current == null) {
+        silenceStartedAtRef.current = now;
+      }
+
+      const silentFor = now - silenceStartedAtRef.current;
+      const sinceLoud =
+        lastLoudAtRef.current != null ? now - lastLoudAtRef.current : 0;
+
+      if (
+        silentFor >= SILENCE_DURATION_MS ||
+        sinceLoud >= SILENCE_DURATION_MS + 200
+      ) {
+        void stopAndProcessRef.current();
+      }
+    }, 120);
+
+    return () => clearInterval(id);
+  }, [status, recorder]);
+
+  // Backup: player status hook (in addition to playback poll).
   useEffect(() => {
     if (playerStatus.playing) {
       wasPlayingRef.current = true;
       return;
     }
-    if (awaitingPlaybackEndRef.current && wasPlayingRef.current && !playerStatus.playing) {
+    if (
+      awaitingPlaybackEndRef.current &&
+      wasPlayingRef.current &&
+      !playerStatus.playing
+    ) {
       resumeAfterSpeech();
     }
   }, [playerStatus.playing, resumeAfterSpeech]);
@@ -256,9 +396,11 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
   useEffect(() => {
     if (!active) {
       clearListenTimer();
+      clearPlaybackWatchdog();
       processingRef.current = false;
       awaitingPlaybackEndRef.current = false;
       wasPlayingRef.current = false;
+      idleStartedAtRef.current = null;
       try {
         if (recorder.isRecording) void recorder.stop();
       } catch {
@@ -270,21 +412,40 @@ export function useHandsFreeLoop({ active, onClip }: Options) {
         // ignore
       }
       setStatus('idle');
-      setMeterLabel('');
-      setHeardSpeech(false);
+      resetSpeechDetection();
       return;
     }
 
-    scheduleListen(500);
+    // Soft start for free-convo wake listening. Lesson openers call speak()
+    // immediately and clear this timer so the mic stays closed during TTS.
+    scheduleListen(600);
+
     const id = setInterval(() => {
       if (!activeRef.current) return;
       if (processingRef.current) return;
-      if (awaitingPlaybackEndRef.current) return;
       if (recorder.isRecording) return;
+      if (statusRef.current === 'recording') return;
+      if (statusRef.current === 'speaking') return;
+      if (statusRef.current === 'processing') return;
+
+      // If playback flag got stuck, clear it after a short idle stall.
+      if (awaitingPlaybackEndRef.current) {
+        const idleFor = idleStartedAtRef.current
+          ? Date.now() - idleStartedAtRef.current
+          : 0;
+        if (statusRef.current === 'idle' && idleFor > 2500) {
+          awaitingPlaybackEndRef.current = false;
+          wasPlayingRef.current = false;
+          clearPlaybackWatchdog();
+        } else {
+          return;
+        }
+      }
+
       if (statusRef.current === 'idle') {
         void startListeningRef.current();
       }
-    }, 1500);
+    }, 700);
 
     return () => {
       clearInterval(id);

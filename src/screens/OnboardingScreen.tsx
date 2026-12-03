@@ -6,6 +6,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { useAuth } from '../auth/AuthContext';
 import {
@@ -35,7 +36,7 @@ export function OnboardingScreen() {
   };
 
   return (
-    <View style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
       <Text style={styles.kicker}>Welcome</Text>
       <Text style={styles.title}>What's your native language?</Text>
       <Text style={styles.body}>
@@ -70,12 +71,12 @@ export function OnboardingScreen() {
         disabled={saving}
       >
         {saving ? (
-          <ActivityIndicator color="#fff" />
+          <ActivityIndicator color={colors.onAccent} />
         ) : (
           <Text style={styles.ctaText}>Continue</Text>
         )}
       </TouchableOpacity>
-    </View>
+    </SafeAreaView>
   );
 }
 
@@ -84,8 +85,8 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.bg,
     paddingHorizontal: 20,
-    paddingTop: 48,
-    paddingBottom: 28,
+    paddingTop: 16,
+    paddingBottom: 20,
   },
   kicker: {
     color: colors.accent,
@@ -113,7 +114,7 @@ const styles = StyleSheet.create({
   option: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: colors.bgCard,
+    backgroundColor: colors.bgElevated,
     borderRadius: 14,
     borderWidth: 1,
     borderColor: colors.border,
@@ -122,7 +123,7 @@ const styles = StyleSheet.create({
   },
   optionActive: {
     borderColor: colors.accent,
-    backgroundColor: colors.bgElevated,
+    backgroundColor: colors.accentSoft,
   },
   flag: {
     fontSize: 22,
@@ -152,7 +153,7 @@ const styles = StyleSheet.create({
     opacity: 0.7,
   },
   ctaText: {
-    color: '#fff',
+    color: colors.onAccent,
     fontSize: 17,
     fontWeight: '700',
   },
